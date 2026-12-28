@@ -27,3 +27,4 @@ class ToyotaSafetyFlagsSP:
   UNSUPPORTED_DSU = 1
   GAS_INTERCEPTOR = 2
   ENHANCED_BSM = 4
+  HAS_LTA_BUTTON = 8

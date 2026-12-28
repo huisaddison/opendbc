@@ -25,6 +25,13 @@ UNSUPPORTED_DSU = [
   {"SAFETY_PARAM_SP": ToyotaSafetyFlagsSP.DEFAULT},
   {"SAFETY_PARAM_SP": ToyotaSafetyFlagsSP.UNSUPPORTED_DSU},
 ]
+TORQUE_SP_PARAMS = UNSUPPORTED_DSU + [
+  {"SAFETY_PARAM_SP": ToyotaSafetyFlagsSP.HAS_LTA_BUTTON},
+]
+LTA_BUTTON_SP_PARAMS = [
+  {"SAFETY_PARAM_SP": ToyotaSafetyFlagsSP.DEFAULT},
+  {"SAFETY_PARAM_SP": ToyotaSafetyFlagsSP.HAS_LTA_BUTTON},
+]
 class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyTest):
 
   DBC = "toyota_nodsu_pt_generated"
@@ -45,6 +52,7 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
 
   def setUp(self):
     self._safety_param_sp = self.SAFETY_PARAM_SP
+    self._lda_on_toggle = 0
     libsafety_py.libsafety.set_current_safety_param_sp(self.SAFETY_PARAM_SP)
     super().setUp()
 
@@ -104,8 +112,89 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     values = {"MAIN_ON": enabled}
     return self.packer.make_can_msg_safety(msg, 0, values)
 
+  def _lkas_hud_msg(self, lkas_status: int, lda_on_message: int):
+    values = {"LKAS_STATUS": lkas_status, "LDA_ON_MESSAGE": lda_on_message}
+    return self.packer.make_can_msg_safety("LKAS_HUD", 2, values)
+
+  def _lkas_button_msg(self, enabled):
+    if not (self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON):
+      raise NotImplementedError
+    if enabled:
+      self._lda_on_toggle = 2 if self._lda_on_toggle == 1 else 1
+      return self._lkas_hud_msg(1, self._lda_on_toggle)
+    return self._lkas_hud_msg(1, 0)
+
   def _ignore_frequency_check_msgs(self):
-    return [self._acc_state_msg(False)] if self.SAFETY_PARAM_SP & ToyotaSafetyFlagsSP.UNSUPPORTED_DSU else []
+    msgs = []
+    if self.SAFETY_PARAM_SP & ToyotaSafetyFlagsSP.UNSUPPORTED_DSU:
+      msgs.append(self._acc_state_msg(False))
+    if self.SAFETY_PARAM_SP & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON:
+      msgs.append(self._lkas_button_msg(False))
+    return msgs
+
+  def test_lta_button_boot_and_edges(self):
+    if not (self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON):
+      # When HAS_LTA_BUTTON is not set, 0x412 on bus 2 is ignored
+      self.safety.set_mads_params(True, False, False)
+      self._rx(self._lkas_hud_msg(1, 1))
+      self.assertEqual(-1, self.safety.get_mads_button_press())
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+      return
+
+    # Boot with LKAS_STATUS=1, LDA_ON_MESSAGE=0 must NOT spuriously trigger MADS
+    for boot_status in (0, 1):
+      self.setUp()
+      self.safety.set_mads_params(True, False, False)
+      self._rx(self._acc_state_msg(True))
+      self.safety.set_controls_allowed_lateral(False)
+      self.assertTrue(self._rx(self._lkas_hud_msg(boot_status, 0)))
+      self.assertEqual(0, self.safety.get_mads_button_press())
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+    # Full real-car cycle: boot (1,0) -> OFF press (0,0) -> idle (0,0) -> ON press (1,1) -> hold (1,1) -> clear (1,0) -> lda 1->2
+    self.setUp()
+    self.safety.set_mads_params(True, False, False)
+    self._rx(self._lkas_hud_msg(1, 0))  # boot
+    self.assertEqual(0, self.safety.get_mads_button_press())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+    # OFF press: LKAS_STATUS 1 -> 0 while LDA_ON_MESSAGE stays 0
+    self._rx(self._lkas_hud_msg(0, 0))
+    self.assertEqual(1, self.safety.get_mads_button_press())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(self._accel_msg(0.5)))
+
+    # Idle frame resets mads_button_press to NOT_PRESSED
+    self._rx(self._lkas_hud_msg(0, 0))
+    self.assertEqual(0, self.safety.get_mads_button_press())
+
+    # Simulate Panda 3-tick heartbeat timeout revoking lateral
+    self.safety.set_heartbeat_engaged_mads(False)
+    for _ in range(3):
+      self.safety.mads_heartbeat_check()
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.safety.set_heartbeat_engaged_mads(True)
+
+    # ON press: LKAS_STATUS 0 -> 1 and LDA_ON_MESSAGE 0 -> 1 re-enables lateral
+    self._rx(self._lkas_hud_msg(1, 1))
+    self.assertEqual(1, self.safety.get_mads_button_press())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self.safety.get_controls_allowed())
+
+    # Held banner and banner clear (1 -> 0) stay NOT_PRESSED
+    self._rx(self._lkas_hud_msg(1, 1))
+    self.assertEqual(0, self.safety.get_mads_button_press())
+    self._rx(self._lkas_hud_msg(1, 0))
+    self.assertEqual(0, self.safety.get_mads_button_press())
+
+    # Direct LDA_ON_MESSAGE 1 -> 2 transition (status unchanged) still triggers press
+    self._rx(self._lkas_hud_msg(1, 1))
+    self.assertEqual(1, self.safety.get_mads_button_press())
+    self._rx(self._lkas_hud_msg(1, 2))
+    self.assertEqual(1, self.safety.get_mads_button_press())
+    self._rx(self._lkas_hud_msg(1, 2))
+    self.assertEqual(0, self.safety.get_mads_button_press())
 
   def test_diagnostics(self):
     for should_tx, msg in ((False, b"\x6D\x02\x3E\x00\x00\x00\x00\x00"),  # fwdCamera tester present
@@ -222,7 +311,7 @@ class TestToyotaSafetyGasInterceptorBase(GasInterceptorSafetyTest, TestToyotaSaf
       with self.subTest(test=test.__name__):
         with self.assertRaises(AssertionError):
           test()
-@parameterized_class(UNSUPPORTED_DSU)
+@parameterized_class(TORQUE_SP_PARAMS)
 class TestToyotaSafetyTorque(TestToyotaSafetyBase, common.MotorTorqueSteeringSafetyTest, common.SteerRequestCutSafetyTest):
 
   MAX_RATE_UP = 15
@@ -253,13 +342,14 @@ class TestToyotaSafetyTorque(TestToyotaSafetyBase, common.MotorTorqueSteeringSaf
   def setUp(self):
     super().setUp()
     self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP)
-@parameterized_class(UNSUPPORTED_DSU)
+@parameterized_class(TORQUE_SP_PARAMS)
 class TestToyotaSafetyTorqueGasInterceptor(TestToyotaSafetyGasInterceptorBase, TestToyotaSafetyTorque):
 
   @classmethod
   def setUpClass(cls):
     if cls.__name__ == "TestToyotaSafetyTorqueGasInterceptor":
       raise unittest.SkipTest
+@parameterized_class(LTA_BUTTON_SP_PARAMS)
 class TestToyotaSafetyAngle(TestToyotaSafetyBase, common.AngleSteeringSafetyTest):
 
   # Angle control limits
@@ -276,6 +366,11 @@ class TestToyotaSafetyAngle(TestToyotaSafetyBase, common.AngleSteeringSafetyTest
   @property
   def SAFETY_PARAM(self):
     return self.EPS_SCALE | ToyotaSafetyFlags.LTA
+
+  @classmethod
+  def setUpClass(cls):
+    if cls.__name__ == "TestToyotaSafetyAngle":
+      raise unittest.SkipTest
 
   # Only allow LKA msgs with no actuation
   def test_lka_steer_cmd(self):
@@ -370,8 +465,13 @@ class TestToyotaSafetyAngle(TestToyotaSafetyBase, common.AngleSteeringSafetyTest
         self._rx(self._angle_meas_msg(0))
         self.assertEqual(self.safety.get_angle_meas_min(), 0)
         self.assertEqual(self.safety.get_angle_meas_max(), 0)
+@parameterized_class(LTA_BUTTON_SP_PARAMS)
 class TestToyotaSafetyAngleGasInterceptor(TestToyotaSafetyGasInterceptorBase, TestToyotaSafetyAngle):
-  pass
+
+  @classmethod
+  def setUpClass(cls):
+    if cls.__name__ == "TestToyotaSafetyAngleGasInterceptor":
+      raise unittest.SkipTest
 @parameterized_class(UNSUPPORTED_DSU)
 class TestToyotaAltBrakeSafety(TestToyotaSafetyTorque):
 
@@ -424,7 +524,7 @@ class TestToyotaStockLongitudinalBase(TestToyotaSafetyBase):
         self.assertFalse(self._tx(self._accel_msg_343(accel)))
         should_tx = np.isclose(accel, self.INACTIVE_ACCEL, atol=0.0001)
         self.assertEqual(should_tx, self._tx(self._accel_msg_343(accel, cancel_req=1)))
-@parameterized_class(UNSUPPORTED_DSU)
+@parameterized_class(TORQUE_SP_PARAMS)
 class TestToyotaStockLongitudinalTorque(TestToyotaStockLongitudinalBase, TestToyotaSafetyTorque):
 
   @property
@@ -443,11 +543,17 @@ class TestToyotaStockLongitudinalTorqueEnhancedBsm(TestToyotaStockLongitudinalTo
 
   TX_MSGS = TOYOTA_COMMON_TX_MSGS + [[0x750, 0]]
   SAFETY_PARAM_SP = ToyotaSafetyFlagsSP.ENHANCED_BSM
+@parameterized_class(LTA_BUTTON_SP_PARAMS)
 class TestToyotaStockLongitudinalAngle(TestToyotaStockLongitudinalBase, TestToyotaSafetyAngle):
 
   @property
   def SAFETY_PARAM(self):
     return self.EPS_SCALE | ToyotaSafetyFlags.STOCK_LONGITUDINAL | ToyotaSafetyFlags.LTA
+
+  @classmethod
+  def setUpClass(cls):
+    if cls.__name__ == "TestToyotaStockLongitudinalAngle":
+      raise unittest.SkipTest
 class TestToyotaSecOcSafetyBase(TestToyotaSafetyBase):
 
   DBC = "toyota_secoc_pt_generated"
@@ -492,15 +598,27 @@ class TestToyotaSecOcSafetyBase(TestToyotaSafetyBase):
 
   def _accel_msg(self, accel):
     return self._accel_msg_183(accel)
+@parameterized_class(LTA_BUTTON_SP_PARAMS)
 class TestToyotaSecOcSafetyStockLongitudinal(TestToyotaSecOcSafetyBase, TestToyotaStockLongitudinalBase):
 
   @property
   def SAFETY_PARAM(self):
     return self.EPS_SCALE | ToyotaSafetyFlags.STOCK_LONGITUDINAL | ToyotaSafetyFlags.SECOC
+
+  @classmethod
+  def setUpClass(cls):
+    if cls.__name__ == "TestToyotaSecOcSafetyStockLongitudinal":
+      raise unittest.SkipTest
+@parameterized_class(LTA_BUTTON_SP_PARAMS)
 class TestToyotaSecOcSafety(TestToyotaSecOcSafetyBase):
 
   RELAY_MALFUNCTION_ADDRS = {0: (0x2E4, 0x191, 0x412, 0x131, 0x343, 0x183)}
   FWD_BLACKLISTED_ADDRS = {2: [0x2E4, 0x191, 0x412, 0x131, 0x343, 0x183]}
+
+  @classmethod
+  def setUpClass(cls):
+    if cls.__name__ == "TestToyotaSecOcSafety":
+      raise unittest.SkipTest
 
   @unittest.skip("test not applicable for cars without a DSU")
   def test_block_aeb(self):

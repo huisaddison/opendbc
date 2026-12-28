@@ -46,6 +46,8 @@ class CarState(CarStateBase, CarStateExt):
     self.angle_offset = FirstOrderFilter(None, 60.0, DT_CTRL, initialized=False)
 
     self.lkas_button = 0
+    self.lkas_status = None
+    self.cancel_button = 0
     self.distance_button = 0
 
     self.pcm_follow_distance = 0
@@ -191,11 +193,24 @@ class CarState(CarStateBase, CarStateExt):
       # lkas button is wired to the camera
       prev_lkas_button = self.lkas_button
       self.lkas_button = cp_cam.vl["LKAS_HUD"]["LDA_ON_MESSAGE"]
+      lda_edge = self.lkas_button != 0 and self.lkas_button != prev_lkas_button
 
-      # Cycles between 1 and 2 when pressing the button, then rests back at 0 after ~3s
-      if self.lkas_button != 0 and self.lkas_button != prev_lkas_button:
+      # On some TSS2 platforms (e.g. 2024 RAV4 Hybrid), LDA_ON_MESSAGE only fires on
+      # LTA-ON presses while LKAS_STATUS toggles on every press (ON and OFF).
+      status_edge = False
+      if cp_cam.ts_nanos["LKAS_HUD"]["LKAS_STATUS"] > 0:
+        prev_lkas_status = self.lkas_status
+        self.lkas_status = cp_cam.vl["LKAS_HUD"]["LKAS_STATUS"]
+        status_edge = prev_lkas_status is not None and self.lkas_status != prev_lkas_status
+
+      if lda_edge or status_edge:
         buttonEvents.extend(create_button_events(1, 0, {1: ButtonType.lkas}) +
                             create_button_events(0, 1, {1: ButtonType.lkas}))
+
+      if not (self.CP.flags & ToyotaFlags.SECOC):
+        prev_cancel_button = self.cancel_button
+        self.cancel_button = cp.vl["CLUTCH"]["CANCEL_BTN"]
+        buttonEvents += create_button_events(self.cancel_button, prev_cancel_button, {1: ButtonType.cancel})
 
       if not (self.CP.flags & (ToyotaFlags.RADAR_ACC | ToyotaFlags.SECOC)):
         # distance button is wired to the ACC module (camera or radar)
@@ -218,6 +233,8 @@ class CarState(CarStateBase, CarStateExt):
     pt_messages = [
       ("BLINKERS_STATE", float('nan')),
     ]
+    if CP.flags & ToyotaFlags.TSS2 and not (CP.flags & ToyotaFlags.SECOC):
+      pt_messages.append(("CLUTCH", 0))
     CarStateExt.get_parser(CP, CP_SP, pt_messages)
 
     cam_messages = [

@@ -66,6 +66,9 @@
 #define TOYOTA_GAS_INTERCEPTOR_ADDR_CHECK                                                   \
   {.msg = {{0x201, 0, 6, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
 
+#define TOYOTA_LKAS_HUD_ADDR_CHECK                                                                                                       \
+  {.msg = {{0x412, 2, 8, 1U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_frequency_check = true}, { 0 }, { 0 }}}, \
+
 static uint32_t toyota_compute_checksum(const CANPacket_t *msg) {
   uint32_t len = GET_LEN(msg);
   uint8_t checksum = (uint8_t)(msg->addr) + (uint8_t)((unsigned int)(msg->addr) >> 8U) + (uint8_t)(len);
@@ -171,6 +174,17 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
 
   if (msg_matches(msg, 0x365U, 0U)) {
     safety.acc_main_on = GET_BIT(msg, 0U);
+  }
+
+  if (msg_matches(msg, 0x412U, 2U)) {
+    const uint8_t lkas_status = (msg->data[0] >> 6U) & 0x3U;
+    const uint8_t lda_on_msg = (msg->data[3] >> 6U) & 0x3U;
+    const bool lda_edge = (lda_on_msg != 0U) && (lda_on_msg != safety.toyota_lkas_button_prev);
+    const bool status_edge = safety.toyota_lkas_hud_seen && (lkas_status != safety.toyota_lkas_status_prev);
+    safety.mads_button_press = (lda_edge || status_edge) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+    safety.toyota_lkas_button_prev = lda_on_msg;
+    safety.toyota_lkas_status_prev = lkas_status;
+    safety.toyota_lkas_hud_seen = true;
   }
 
   // sample gas interceptor
@@ -441,6 +455,7 @@ static safety_config toyota_init(uint16_t param) {
   const uint16_t TOYOTA_PARAM_SP_UNSUPPORTED_DSU = 1;
   const uint16_t TOYTOA_PARAM_SP_GAS_INTERCEPTOR = 2;
   const uint16_t TOYOTA_PARAM_SP_ENHANCED_BSM = 4;
+  const uint16_t TOYOTA_PARAM_SP_HAS_LTA_BUTTON = 8;
 
 #ifdef ALLOW_DEBUG
   const uint32_t TOYOTA_PARAM_SECOC = 8UL << TOYOTA_PARAM_OFFSET;
@@ -456,6 +471,7 @@ static safety_config toyota_init(uint16_t param) {
   const bool toyota_unsupported_dsu = GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_UNSUPPORTED_DSU);
   safety_setup.enable_gas_interceptor = GET_FLAG(safety_setup.current_safety_param_sp, TOYTOA_PARAM_SP_GAS_INTERCEPTOR);
   safety_setup.toyota_enhanced_bsm = GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_ENHANCED_BSM);
+  safety_setup.toyota_has_lta_button = GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_HAS_LTA_BUTTON);
 
   // gas interceptor should not be used if openpilot is not controlling longitudinal or is a TSK car
   if (safety_setup.toyota_stock_longitudinal || safety_setup.toyota_secoc) {
@@ -482,20 +498,43 @@ static safety_config toyota_init(uint16_t param) {
       TOYOTA_SECOC_RX_CHECKS
       TOYOTA_PCM_CRUISE_2_ADDR_CHECK
     };
+    static const RxCheck toyota_secoc_lta_button_rx_checks[] = {
+      TOYOTA_SECOC_RX_CHECKS
+      TOYOTA_PCM_CRUISE_2_ADDR_CHECK
+      TOYOTA_LKAS_HUD_ADDR_CHECK
+    };
 
-    SET_RX_CHECKS(toyota_secoc_rx_checks, ret);
+    if (safety_setup.toyota_has_lta_button) {
+      SET_RX_CHECKS(toyota_secoc_lta_button_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(toyota_secoc_rx_checks, ret);
+    }
   } else if (safety_setup.toyota_lta) {
     // Check the quality flag for angle measurement when using LTA, since it's not set on TSS-P cars
     static const RxCheck toyota_lta_rx_checks[] = {
       TOYOTA_RX_CHECKS(true)
       TOYOTA_PCM_CRUISE_2_ADDR_CHECK
     };
+    static const RxCheck toyota_lta_button_rx_checks[] = {
+      TOYOTA_RX_CHECKS(true)
+      TOYOTA_PCM_CRUISE_2_ADDR_CHECK
+      TOYOTA_LKAS_HUD_ADDR_CHECK
+    };
 
-    SET_RX_CHECKS(toyota_lta_rx_checks, ret);
+    if (safety_setup.toyota_has_lta_button) {
+      SET_RX_CHECKS(toyota_lta_button_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(toyota_lta_rx_checks, ret);
+    }
   } else {
     static const RxCheck toyota_lka_rx_checks[] = {
       TOYOTA_RX_CHECKS(false)
       TOYOTA_PCM_CRUISE_2_ADDR_CHECK
+    };
+    static const RxCheck toyota_lka_lta_button_rx_checks[] = {
+      TOYOTA_RX_CHECKS(false)
+      TOYOTA_PCM_CRUISE_2_ADDR_CHECK
+      TOYOTA_LKAS_HUD_ADDR_CHECK
     };
     static const RxCheck toyota_lka_alt_brake_rx_checks[] = {
       TOYOTA_ALT_BRAKE_RX_CHECKS(false)
@@ -513,6 +552,8 @@ static safety_config toyota_init(uint16_t param) {
     if (!safety_setup.toyota_alt_brake) {
       if (toyota_unsupported_dsu) {
         SET_RX_CHECKS(toyota_lka_unsupported_dsu_rx_checks, ret);
+      } else if (safety_setup.toyota_has_lta_button) {
+        SET_RX_CHECKS(toyota_lka_lta_button_rx_checks, ret);
       } else {
         SET_RX_CHECKS(toyota_lka_rx_checks, ret);
       }
@@ -538,13 +579,29 @@ static safety_config toyota_init(uint16_t param) {
         TOYOTA_PCM_CRUISE_2_ADDR_CHECK
         TOYOTA_GAS_INTERCEPTOR_ADDR_CHECK
       };
+      static const RxCheck toyota_lta_button_interceptor_rx_checks[] = {
+        TOYOTA_RX_CHECKS(true)
+        TOYOTA_PCM_CRUISE_2_ADDR_CHECK
+        TOYOTA_GAS_INTERCEPTOR_ADDR_CHECK
+        TOYOTA_LKAS_HUD_ADDR_CHECK
+      };
 
-      SET_RX_CHECKS(toyota_lta_interceptor_rx_checks, ret);
+      if (safety_setup.toyota_has_lta_button) {
+        SET_RX_CHECKS(toyota_lta_button_interceptor_rx_checks, ret);
+      } else {
+        SET_RX_CHECKS(toyota_lta_interceptor_rx_checks, ret);
+      }
     } else {
       static const RxCheck toyota_lka_interceptor_rx_checks[] = {
         TOYOTA_RX_CHECKS(false)
         TOYOTA_PCM_CRUISE_2_ADDR_CHECK
         TOYOTA_GAS_INTERCEPTOR_ADDR_CHECK
+      };
+      static const RxCheck toyota_lka_lta_button_interceptor_rx_checks[] = {
+        TOYOTA_RX_CHECKS(false)
+        TOYOTA_PCM_CRUISE_2_ADDR_CHECK
+        TOYOTA_GAS_INTERCEPTOR_ADDR_CHECK
+        TOYOTA_LKAS_HUD_ADDR_CHECK
       };
       static const RxCheck toyota_lka_alt_brake_interceptor_rx_checks[] = {
         TOYOTA_ALT_BRAKE_RX_CHECKS(false)
@@ -565,6 +622,8 @@ static safety_config toyota_init(uint16_t param) {
       if (!safety_setup.toyota_alt_brake) {
         if (toyota_unsupported_dsu) {
           SET_RX_CHECKS(toyota_lka_unsupported_dsu_interceptor_rx_checks, ret);
+        } else if (safety_setup.toyota_has_lta_button) {
+          SET_RX_CHECKS(toyota_lka_lta_button_interceptor_rx_checks, ret);
         } else {
           SET_RX_CHECKS(toyota_lka_interceptor_rx_checks, ret);
         }

@@ -355,6 +355,9 @@ typedef struct {
 
   // sunnypilot
   int gas_interceptor_prev;
+  uint8_t toyota_lkas_button_prev;
+  uint8_t toyota_lkas_status_prev;
+  bool toyota_lkas_hud_seen;
 
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
@@ -430,6 +433,8 @@ typedef struct {
 
   bool tesla_fsd_14;
   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
+
+  bool toyota_has_lta_button;
 } SafetySetup;
 
 typedef struct {
