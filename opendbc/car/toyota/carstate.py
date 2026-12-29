@@ -190,22 +190,16 @@ class CarState(CarStateBase, CarStateExt):
     buttonEvents = []
     prev_distance_button = self.distance_button
     if self.CP.flags & ToyotaFlags.TSS2:
-      # lkas button is wired to the camera
-      prev_lkas_button = self.lkas_button
-      self.lkas_button = cp_cam.vl["LKAS_HUD"]["LDA_ON_MESSAGE"]
-      lda_edge = self.lkas_button != 0 and self.lkas_button != prev_lkas_button
-
-      # On some TSS2 platforms (e.g. 2024 RAV4 Hybrid), LDA_ON_MESSAGE only fires on
-      # LTA-ON presses while LKAS_STATUS toggles on every press (ON and OFF).
-      status_edge = False
+      # lkas button is wired to the camera; LKAS_STATUS toggles 0 <-> 1 once per physical press.
+      # Seed on first received LKAS_HUD frame so boot state (1 if stock LTA was left ON) does not fire.
+      # Do not OR with LDA_ON_MESSAGE: when rolling without a saved set speed, the camera can update
+      # LDA_ON_MESSAGE and LKAS_STATUS on adjacent 180 ms event frames, double-toggling MADS.
       if cp_cam.ts_nanos["LKAS_HUD"]["LKAS_STATUS"] > 0:
         prev_lkas_status = self.lkas_status
         self.lkas_status = cp_cam.vl["LKAS_HUD"]["LKAS_STATUS"]
-        status_edge = prev_lkas_status is not None and self.lkas_status != prev_lkas_status
-
-      if lda_edge or status_edge:
-        buttonEvents.extend(create_button_events(1, 0, {1: ButtonType.lkas}) +
-                            create_button_events(0, 1, {1: ButtonType.lkas}))
+        if prev_lkas_status is not None and self.lkas_status != prev_lkas_status:
+          buttonEvents.extend(create_button_events(1, 0, {1: ButtonType.lkas}) +
+                              create_button_events(0, 1, {1: ButtonType.lkas}))
 
       if not (self.CP.flags & ToyotaFlags.SECOC):
         prev_cancel_button = self.cancel_button
