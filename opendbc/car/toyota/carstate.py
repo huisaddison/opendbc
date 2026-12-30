@@ -45,8 +45,7 @@ class CarState(CarStateBase, CarStateExt):
     self.accurate_steer_angle_seen = False
     self.angle_offset = FirstOrderFilter(None, 60.0, DT_CTRL, initialized=False)
 
-    self.lkas_button = 0
-    self.lkas_status = None
+    self.lda_sa_toggle = 0
     self.cancel_button = 0
     self.distance_button = 0
 
@@ -190,16 +189,15 @@ class CarState(CarStateBase, CarStateExt):
     buttonEvents = []
     prev_distance_button = self.distance_button
     if self.CP.flags & ToyotaFlags.TSS2:
-      # lkas button is wired to the camera; LKAS_STATUS toggles 0 <-> 1 once per physical press.
-      # Seed on first received LKAS_HUD frame so boot state (1 if stock LTA was left ON) does not fire.
-      # Do not OR with LDA_ON_MESSAGE: when rolling without a saved set speed, the camera can update
-      # LDA_ON_MESSAGE and LKAS_STATUS on adjacent 180 ms event frames, double-toggling MADS.
-      if cp_cam.ts_nanos["LKAS_HUD"]["LKAS_STATUS"] > 0:
-        prev_lkas_status = self.lkas_status
-        self.lkas_status = cp_cam.vl["LKAS_HUD"]["LKAS_STATUS"]
-        if prev_lkas_status is not None and self.lkas_status != prev_lkas_status:
-          buttonEvents.extend(create_button_events(1, 0, {1: ButtonType.lkas}) +
-                              create_button_events(0, 1, {1: ButtonType.lkas}))
+      # lkas button is wired to the camera; LDA_SA_TOGGLE toggles 1 <-> 2 once per physical press.
+      # Seed on the first valid {1, 2} sample so boot NVRAM state and invalid {0, 3} samples never fire.
+      if cp_cam.ts_nanos["LKAS_HUD"]["LDA_SA_TOGGLE"] > 0:
+        lda_sa_toggle = int(cp_cam.vl["LKAS_HUD"]["LDA_SA_TOGGLE"])
+        if lda_sa_toggle in (1, 2):
+          if self.lda_sa_toggle != 0 and lda_sa_toggle != self.lda_sa_toggle:
+            buttonEvents.extend(create_button_events(1, 0, {1: ButtonType.lkas}) +
+                                create_button_events(0, 1, {1: ButtonType.lkas}))
+          self.lda_sa_toggle = lda_sa_toggle
 
       if not (self.CP.flags & ToyotaFlags.SECOC):
         prev_cancel_button = self.cancel_button
@@ -235,6 +233,8 @@ class CarState(CarStateBase, CarStateExt):
       ("RSA1", 0),
       ("RSA2", 0),
     ]
+    if CP.carFingerprint != CAR.TOYOTA_PRIUS_V:
+      cam_messages.append(("LKAS_HUD", float('nan')))
 
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),

@@ -110,6 +110,10 @@ static int TOYOTA_GET_INTERCEPTOR(const CANPacket_t *msg) {
 }
 
 static void toyota_rx_hook(const CANPacket_t *msg) {
+  if ((safety.toyota_lda_sa_toggle_prev != 0U) && (safety.mads_button_press == MADS_BUTTON_PRESSED)) {
+    safety.mads_button_press = MADS_BUTTON_NOT_PRESSED;
+  }
+
   // get eps motor torque (0.66 factor in dbc)
   if (msg_matches(msg, 0x260U, 0U)) {
     int torque_meas_new = to_signed(GET_BYTES_BE(msg, 5, 2), 16);
@@ -177,14 +181,13 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
   }
 
   if (msg_matches(msg, 0x412U, 2U)) {
-    const uint8_t lkas_status = (msg->data[0] >> 6U) & 0x3U;
-    const uint8_t lda_on_msg = (msg->data[3] >> 6U) & 0x3U;
-    const bool lda_edge = (lda_on_msg != 0U) && (lda_on_msg != safety.toyota_lkas_button_prev);
-    const bool status_edge = safety.toyota_lkas_hud_seen && (lkas_status != safety.toyota_lkas_status_prev);
-    safety.mads_button_press = (lda_edge || status_edge) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
-    safety.toyota_lkas_button_prev = lda_on_msg;
-    safety.toyota_lkas_status_prev = lkas_status;
-    safety.toyota_lkas_hud_seen = true;
+    const uint8_t lda_sa_toggle = (uint8_t)(((uint32_t)msg->data[2] >> 3U) & 0x3U);
+    bool lta_pressed = false;
+    if ((lda_sa_toggle == 1U) || (lda_sa_toggle == 2U)) {
+      lta_pressed = (safety.toyota_lda_sa_toggle_prev != 0U) && (lda_sa_toggle != safety.toyota_lda_sa_toggle_prev);
+      safety.toyota_lda_sa_toggle_prev = lda_sa_toggle;
+    }
+    safety.mads_button_press = lta_pressed ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
   }
 
   // sample gas interceptor

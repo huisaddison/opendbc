@@ -52,7 +52,7 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
 
   def setUp(self):
     self._safety_param_sp = self.SAFETY_PARAM_SP
-    self._lda_on_toggle = 0
+    self._lda_sa_toggle = 1
     libsafety_py.libsafety.set_current_safety_param_sp(self.SAFETY_PARAM_SP)
     super().setUp()
 
@@ -112,17 +112,50 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     values = {"MAIN_ON": enabled}
     return self.packer.make_can_msg_safety(msg, 0, values)
 
-  def _lkas_hud_msg(self, lkas_status: int, lda_on_message: int):
-    values = {"LKAS_STATUS": lkas_status, "LDA_ON_MESSAGE": lda_on_message}
+  def _lkas_hud_msg(self, lkas_status: int = 1, lda_on_message: int = 0, lda_sa_toggle: int = 1, barriers: int = 0):
+    values = {
+      "LKAS_STATUS": lkas_status,
+      "LDA_ON_MESSAGE": lda_on_message,
+      "LDA_SA_TOGGLE": lda_sa_toggle,
+      "BARRIERS": barriers,
+    }
     return self.packer.make_can_msg_safety("LKAS_HUD", 2, values)
 
   def _lkas_button_msg(self, enabled):
     if not (self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON):
       raise NotImplementedError
     if enabled:
-      self._lda_on_toggle = 2 if self._lda_on_toggle == 1 else 1
-      return self._lkas_hud_msg(1, self._lda_on_toggle)
-    return self._lkas_hud_msg(1, 0)
+      self._lda_sa_toggle = 2 if self._lda_sa_toggle == 1 else 1
+    return self._lkas_hud_msg(lda_sa_toggle=self._lda_sa_toggle)
+
+  def _seed_lta_hud(self):
+    if self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON:
+      self._rx(self._lkas_button_msg(False))
+
+  def test_enable_control_allowed_with_mads_button(self):
+    # Camera continuously broadcasts 1 Hz LKAS_HUD before the first physical LTA press.
+    self._seed_lta_hud()
+    super().test_enable_control_allowed_with_mads_button()
+
+  def test_engage_with_brake_pressed(self):
+    self._seed_lta_hud()
+    super().test_engage_with_brake_pressed()
+
+  def test_enable_control_allowed_with_mads_button_and_disable_with_main_cruise(self):
+    self._seed_lta_hud()
+    super().test_enable_control_allowed_with_mads_button_and_disable_with_main_cruise()
+
+  def test_alt_exp_before_safety_mode_keeps_mads(self):
+    if not (self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON):
+      super().test_alt_exp_before_safety_mode_keeps_mads()
+      return
+    self.safety.set_mads_params(True, False, False)
+    self._reset_safety_hooks()
+    self.assertTrue(self.safety.get_enable_mads())
+    self._seed_lta_hud()
+    self._rx(self._lkas_button_msg(True))
+    self._rx(self._lkas_button_msg(False))
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
 
   def _ignore_frequency_check_msgs(self):
     msgs = []
@@ -136,37 +169,43 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     if not (self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON):
       # When HAS_LTA_BUTTON is not set, 0x412 on bus 2 is ignored
       self.safety.set_mads_params(True, False, False)
-      self._rx(self._lkas_hud_msg(1, 1))
+      self._rx(self._lkas_hud_msg(lkas_status=1, lda_on_message=1, lda_sa_toggle=1))
+      self._rx(self._lkas_hud_msg(lkas_status=1, lda_on_message=1, lda_sa_toggle=2))
       self.assertEqual(-1, self.safety.get_mads_button_press())
       self.assertFalse(self.safety.get_controls_allowed_lateral())
       return
 
-    # Boot with LKAS_STATUS=1, LDA_ON_MESSAGE=0 must NOT spuriously trigger MADS
-    for boot_status in (0, 1):
-      self.setUp()
-      self.safety.set_mads_params(True, False, False)
-      self._rx(self._acc_state_msg(True))
-      self.safety.set_controls_allowed_lateral(False)
-      self.assertTrue(self._rx(self._lkas_hud_msg(boot_status, 0)))
-      self.assertEqual(0, self.safety.get_mads_button_press())
-      self.assertFalse(self.safety.get_controls_allowed_lateral())
+    # 1. Boot non-trigger for all 4 raw 2-bit values (0, 1, 2, 3) plus 0 -> 1 and 3 -> 2 initial seeding.
+    for boot_toggle, next_toggle in ((0, 1), (3, 2), (1, 1), (2, 2)):
+      with self.subTest(boot_toggle=boot_toggle, next_toggle=next_toggle):
+        self.setUp()
+        self.safety.set_mads_params(True, False, False)
+        self._rx(self._acc_state_msg(True))
+        self.safety.set_controls_allowed_lateral(False)
+        self.assertTrue(self._rx(self._lkas_hud_msg(lkas_status=1, lda_on_message=0, lda_sa_toggle=boot_toggle)))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertTrue(self._rx(self._lkas_hud_msg(lkas_status=1, lda_on_message=0, lda_sa_toggle=next_toggle)))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
 
-    # Full real-car cycle: boot (1,0) -> OFF press (0,0) -> idle (0,0) -> ON press (1,1) -> hold (1,1) -> clear (1,0) -> lda 1->2
+    # 2. Valid 1 -> 2 -> 1 toggle cycles, idle reset, 3-tick heartbeat revocation + LTA recovery, and long isolation.
     self.setUp()
     self.safety.set_mads_params(True, False, False)
-    self._rx(self._lkas_hud_msg(1, 0))  # boot
+    self._rx(self._lkas_hud_msg(lkas_status=1, lda_on_message=0, lda_sa_toggle=1))  # seed ON
     self.assertEqual(0, self.safety.get_mads_button_press())
     self.assertFalse(self.safety.get_controls_allowed_lateral())
 
-    # OFF press: LKAS_STATUS 1 -> 0 while LDA_ON_MESSAGE stays 0
-    self._rx(self._lkas_hud_msg(0, 0))
+    # First press: 1 -> 2
+    self._rx(self._lkas_hud_msg(lkas_status=0, lda_on_message=0, lda_sa_toggle=2))
     self.assertEqual(1, self.safety.get_mads_button_press())
     self.assertTrue(self.safety.get_controls_allowed_lateral())
     self.assertFalse(self.safety.get_controls_allowed())
     self.assertFalse(self._tx(self._accel_msg(0.5)))
 
-    # Idle frame resets mads_button_press to NOT_PRESSED
-    self._rx(self._lkas_hud_msg(0, 0))
+    # Sub-1s re-press recovery: a non-0x412 Bus 0 frame auto-resets mads_button_press to NOT_PRESSED
+    # so rapid LTA presses (< 1.0 s) still generate rising edges without an intervening 1 Hz 0x412 frame.
+    self._rx(self._speed_msg(0))
     self.assertEqual(0, self.safety.get_mads_button_press())
 
     # Simulate Panda 3-tick heartbeat timeout revoking lateral
@@ -176,25 +215,82 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     self.assertFalse(self.safety.get_controls_allowed_lateral())
     self.safety.set_heartbeat_engaged_mads(True)
 
-    # ON press: LKAS_STATUS 0 -> 1 and LDA_ON_MESSAGE 0 -> 1 re-enables lateral
-    self._rx(self._lkas_hud_msg(1, 1))
+    # 3. 180 ms split 0x412 button burst: LDA_SA_TOGGLE flips 2 -> 1 on frame 1 while LKAS_STATUS/LDA_ON_MESSAGE lag
+    self._rx(self._lkas_hud_msg(lkas_status=0, lda_on_message=0, lda_sa_toggle=1))
     self.assertEqual(1, self.safety.get_mads_button_press())
     self.assertTrue(self.safety.get_controls_allowed_lateral())
     self.assertFalse(self.safety.get_controls_allowed())
+    # Auto-reset also fires when toyota_lda_sa_toggle_prev == 1U (kills 0U -> 1U mutant).
+    self._rx(self._speed_msg(0))
+    self.assertEqual(0, self.safety.get_mads_button_press())
+    # Frame 2 (+180 ms): HUD catches up, toggle stays 1 -> NOT_PRESSED
+    self._rx(self._lkas_hud_msg(lkas_status=1, lda_on_message=1, lda_sa_toggle=1))
+    self.assertEqual(0, self.safety.get_mads_button_press())
 
-    # Held banner and banner clear (1 -> 0) stay NOT_PRESSED
-    self._rx(self._lkas_hud_msg(1, 1))
-    self.assertEqual(0, self.safety.get_mads_button_press())
-    self._rx(self._lkas_hud_msg(1, 0))
-    self.assertEqual(0, self.safety.get_mads_button_press())
+    # 4. Autonomous HUD immunity while LDA_SA_TOGGLE stays fixed at 1 and at 2 (lane-lock, lane-loss dip, banner, noise bits)
+    for fixed_toggle in (1, 2):
+      with self.subTest(fixed_toggle=fixed_toggle):
+        self.setUp()
+        self.safety.set_mads_params(True, False, False)
+        self._rx(self._lkas_hud_msg(lkas_status=1, lda_on_message=0, lda_sa_toggle=fixed_toggle))
+        for status, lda_msg, barriers in (
+          (2, 0, 1),  # lane-lock 1 -> 2
+          (1, 0, 0),  # CRUISE_ACTIVE 1 -> 0 drop 2 -> 1 (+131-290 ms)
+          (2, 0, 1),  # re-lock
+          (0, 0, 0),  # active DRCC lane-loss dip 2 -> 0
+          (1, 0, 0),  # lane-loss recovery 0 -> 1
+          (1, 1, 0),  # LDA_ON_MESSAGE 0 -> 1
+          (1, 2, 0),  # LDA_ON_MESSAGE 1 -> 2
+          (1, 0, 0),  # LDA_ON_MESSAGE clear 2 -> 0
+        ):
+          self._rx(self._lkas_hud_msg(lkas_status=status, lda_on_message=lda_msg, lda_sa_toggle=fixed_toggle, barriers=barriers))
+          self.assertEqual(0, self.safety.get_mads_button_press())
+          self.assertFalse(self.safety.get_controls_allowed_lateral())
 
-    # Direct LDA_ON_MESSAGE 1 -> 2 transition (status unchanged) still triggers press
-    self._rx(self._lkas_hud_msg(1, 1))
-    self.assertEqual(1, self.safety.get_mads_button_press())
-    self._rx(self._lkas_hud_msg(1, 2))
-    self.assertEqual(1, self.safety.get_mads_button_press())
-    self._rx(self._lkas_hud_msg(1, 2))
-    self.assertEqual(0, self.safety.get_mads_button_press())
+        # Flip all non-target bits in data[2] (mask 0xE7, covering bits 18 and 21) and bytes 1, 4..7 to 0xFF
+        dat_on = bytes([0x40, 0xFF, 0xE7 | (fixed_toggle << 3), 0x00, 0xFF, 0xFF, 0xFF, 0xFF])
+        self._rx(libsafety_py.make_CANPacket(0x412, 2, dat_on))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        # Short-DLC (len < 8) Bus 2 0x412 must be ignored without pulsing or clobbering prev.
+        other_toggle = 2 if fixed_toggle == 1 else 1
+        self._rx(libsafety_py.make_CANPacket(0x412, 2, bytes([0x40, 0x00, other_toggle << 3, 0x00])))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        # Prove prev toggle state was intact by issuing a valid flip.
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=other_toggle))
+        self.assertEqual(1, self.safety.get_mads_button_press())
+        # Back-to-back 0x412 flip (no Bus 0 frame in between) still emits a fresh press pulse.
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=fixed_toggle))
+        self.assertEqual(1, self.safety.get_mads_button_press())
+
+    # 5. Pre-seed invalid sequence (0 -> 3 -> 0) and post-seed invalid/fault values (0, 3) do not pulse or clobber prev
+    for start_toggle, flip_toggle in ((1, 2), (2, 1)):
+      with self.subTest(start_toggle=start_toggle, flip_toggle=flip_toggle):
+        self.setUp()
+        self.safety.set_mads_params(True, False, False)
+        for init_invalid in (0, 3, 0):
+          self._rx(self._lkas_hud_msg(lda_sa_toggle=init_invalid))
+          self.assertEqual(0, self.safety.get_mads_button_press())
+          self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=start_toggle))
+        for val in (0, start_toggle, 3, start_toggle):
+          self._rx(self._lkas_hud_msg(lda_sa_toggle=val))
+          self.assertEqual(0, self.safety.get_mads_button_press())
+          self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=flip_toggle))
+        self.assertEqual(1, self.safety.get_mads_button_press())
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
+        # Invalid frame immediately after a valid press clears mads_button_press without clobbering prev.
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=0))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=start_toggle))
+        self.assertEqual(1, self.safety.get_mads_button_press())
+        # Auto-reset when prev == start_toggle followed by another flip still fires.
+        self._rx(self._speed_msg(0))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=flip_toggle))
+        self.assertEqual(1, self.safety.get_mads_button_press())
 
   def test_diagnostics(self):
     for should_tx, msg in ((False, b"\x6D\x02\x3E\x00\x00\x00\x00\x00"),  # fwdCamera tester present

@@ -355,9 +355,7 @@ typedef struct {
 
   // sunnypilot
   int gas_interceptor_prev;
-  uint8_t toyota_lkas_button_prev;
-  uint8_t toyota_lkas_status_prev;
-  bool toyota_lkas_hud_seen;
+  uint8_t toyota_lda_sa_toggle_prev;
 
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
