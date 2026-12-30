@@ -132,18 +132,75 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     if self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON:
       self._rx(self._lkas_button_msg(False))
 
+  def _arm_and_clear_lat(self):
+    # set_mads_params resets acc_main.previous = false, so arm after it and clear lat
+    # so the subsequent test asserts the LTA button edge itself rather than acc_main rising.
+    self._rx(self._acc_state_msg(True))
+    self.safety.set_controls_allowed_lateral(False)
+
   def test_enable_control_allowed_with_mads_button(self):
-    # Camera continuously broadcasts 1 Hz LKAS_HUD before the first physical LTA press.
-    self._seed_lta_hud()
-    super().test_enable_control_allowed_with_mads_button()
+    if not (self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON):
+      super().test_enable_control_allowed_with_mads_button()
+      return
+    for enable_mads in (True, False):
+      with self.subTest("enable_mads", mads_enabled=enable_mads):
+        self.safety.set_mads_params(enable_mads, False, False)
+        self._rx(self._acc_state_msg(False))
+        # Camera continuously broadcasts 1 Hz LKAS_HUD before the first physical LTA press.
+        self._seed_lta_hud()
+        # With Main Cruise OFF, pressing LTA updates prev toggle without pulsing or unlocking Panda.
+        self._rx(self._lkas_button_msg(True))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        # Turning Main Cruise ON + idle 0x412 emits no stale phantom pulse.
+        self._arm_and_clear_lat()
+        self._rx(self._lkas_button_msg(False))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        # Pressing LTA while armed unlocks lateral when MADS is enabled.
+        self._rx(self._lkas_button_msg(True))
+        self._rx(self._lkas_button_msg(False))
+        self.assertEqual(enable_mads, self.safety.get_controls_allowed_lateral())
 
   def test_engage_with_brake_pressed(self):
-    self._seed_lta_hud()
-    super().test_engage_with_brake_pressed()
+    if not (self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON):
+      super().test_engage_with_brake_pressed()
+      return
+    for engage_method in ("mads_button", "acc_main_on"):
+      for enable_mads in (True, False):
+        for pause_lateral_on_brake in (True, False):
+          with self.subTest(engage_method=engage_method, enable_mads=enable_mads, pause_lateral_on_brake=pause_lateral_on_brake):
+            self.setUp()
+            self.safety.set_mads_params(enable_mads, False, pause_lateral_on_brake)
+            if engage_method == "mads_button":
+              self._seed_lta_hud()
+              self._arm_and_clear_lat()
+              self._rx(self._user_brake_msg(True))
+              self._rx(self._lkas_button_msg(True))
+            else:
+              self._rx(self._user_brake_msg(True))
+              self.safety.set_acc_main_on(True)
+              self.assertTrue(self.safety.get_acc_main_on())
+            self._rx(self._speed_msg(0))
+            self.assertEqual(enable_mads and not pause_lateral_on_brake, self.safety.get_controls_allowed_lateral())
 
   def test_enable_control_allowed_with_mads_button_and_disable_with_main_cruise(self):
-    self._seed_lta_hud()
-    super().test_enable_control_allowed_with_mads_button_and_disable_with_main_cruise()
+    if not (self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON):
+      super().test_enable_control_allowed_with_mads_button_and_disable_with_main_cruise()
+      return
+    for enable_mads in (True, False):
+      with self.subTest("enable_mads", mads_enabled=enable_mads):
+        self.safety.set_mads_params(enable_mads, False, False)
+        self._rx(self._acc_state_msg(False))
+        self._seed_lta_hud()
+        self._rx(self._lkas_button_msg(True))
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self._arm_and_clear_lat()
+        self._rx(self._lkas_button_msg(True))
+        self._rx(self._lkas_button_msg(False))
+        self.assertEqual(enable_mads, self.safety.get_controls_allowed_lateral())
+        self._rx(self._acc_state_msg(False))
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
 
   def test_alt_exp_before_safety_mode_keeps_mads(self):
     if not (self._safety_param_sp & ToyotaSafetyFlagsSP.HAS_LTA_BUTTON):
@@ -153,6 +210,7 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     self._reset_safety_hooks()
     self.assertTrue(self.safety.get_enable_mads())
     self._seed_lta_hud()
+    self._arm_and_clear_lat()
     self._rx(self._lkas_button_msg(True))
     self._rx(self._lkas_button_msg(False))
     self.assertTrue(self.safety.get_controls_allowed_lateral())
@@ -192,6 +250,7 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
     # 2. Valid 1 -> 2 -> 1 toggle cycles, idle reset, 3-tick heartbeat revocation + LTA recovery, and long isolation.
     self.setUp()
     self.safety.set_mads_params(True, False, False)
+    self._arm_and_clear_lat()
     self._rx(self._lkas_hud_msg(lkas_status=1, lda_on_message=0, lda_sa_toggle=1))  # seed ON
     self.assertEqual(0, self.safety.get_mads_button_press())
     self.assertFalse(self.safety.get_controls_allowed_lateral())
@@ -232,6 +291,7 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
       with self.subTest(fixed_toggle=fixed_toggle):
         self.setUp()
         self.safety.set_mads_params(True, False, False)
+        self._arm_and_clear_lat()
         self._rx(self._lkas_hud_msg(lkas_status=1, lda_on_message=0, lda_sa_toggle=fixed_toggle))
         for status, lda_msg, barriers in (
           (2, 0, 1),  # lane-lock 1 -> 2
@@ -269,6 +329,7 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
       with self.subTest(start_toggle=start_toggle, flip_toggle=flip_toggle):
         self.setUp()
         self.safety.set_mads_params(True, False, False)
+        self._arm_and_clear_lat()
         for init_invalid in (0, 3, 0):
           self._rx(self._lkas_hud_msg(lda_sa_toggle=init_invalid))
           self.assertEqual(0, self.safety.get_mads_button_press())
@@ -291,6 +352,30 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
         self.assertEqual(0, self.safety.get_mads_button_press())
         self._rx(self._lkas_hud_msg(lda_sa_toggle=flip_toggle))
         self.assertEqual(1, self.safety.get_mads_button_press())
+
+    # 6. Master Cruise OFF (acc_main_on == False) suppresses LTA pulse for both 1 -> 2 and 2 -> 1
+    # while still updating prev so arming later emits zero stale phantom pulse.
+    for start_toggle, flip_toggle in ((1, 2), (2, 1)):
+      with self.subTest(interlock_start=start_toggle, interlock_flip=flip_toggle):
+        self.setUp()
+        self.safety.set_mads_params(True, False, False)
+        self._rx(self._acc_state_msg(False))
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=start_toggle))
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=flip_toggle))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self._arm_and_clear_lat()
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=flip_toggle))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=start_toggle))
+        self.assertEqual(1, self.safety.get_mads_button_press())
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
+        self._rx(self._acc_state_msg(False))
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self._rx(self._lkas_hud_msg(lda_sa_toggle=flip_toggle))
+        self.assertEqual(0, self.safety.get_mads_button_press())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
 
   def test_diagnostics(self):
     for should_tx, msg in ((False, b"\x6D\x02\x3E\x00\x00\x00\x00\x00"),  # fwdCamera tester present

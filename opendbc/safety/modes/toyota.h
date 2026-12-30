@@ -184,7 +184,7 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
     const uint8_t lda_sa_toggle = (uint8_t)(((uint32_t)msg->data[2] >> 3U) & 0x3U);
     bool lta_pressed = false;
     if ((lda_sa_toggle == 1U) || (lda_sa_toggle == 2U)) {
-      lta_pressed = (safety.toyota_lda_sa_toggle_prev != 0U) && (lda_sa_toggle != safety.toyota_lda_sa_toggle_prev);
+      lta_pressed = safety.acc_main_on && (safety.toyota_lda_sa_toggle_prev != 0U) && (lda_sa_toggle != safety.toyota_lda_sa_toggle_prev);
       safety.toyota_lda_sa_toggle_prev = lda_sa_toggle;
     }
     safety.mads_button_press = lta_pressed ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
