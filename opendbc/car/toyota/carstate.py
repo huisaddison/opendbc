@@ -226,7 +226,7 @@ class CarState(CarStateBase, CarStateExt):
       ("BLINKERS_STATE", float('nan')),
     ]
     if CP.flags & ToyotaFlags.TSS2 and not (CP.flags & ToyotaFlags.SECOC):
-      pt_messages.append(("CLUTCH", 0))
+      pt_messages.append(("CLUTCH", float('nan')))
     CarStateExt.get_parser(CP, CP_SP, pt_messages)
 
     cam_messages = [

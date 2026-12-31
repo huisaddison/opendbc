@@ -320,7 +320,8 @@ class TestToyotaSafetyBase(common.CarSafetyTest, common.LongitudinalAccelSafetyT
         # Prove prev toggle state was intact by issuing a valid flip.
         self._rx(self._lkas_hud_msg(lda_sa_toggle=other_toggle))
         self.assertEqual(1, self.safety.get_mads_button_press())
-        # Back-to-back 0x412 flip (no Bus 0 frame in between) still emits a fresh press pulse.
+        # Back-to-back 0x412 flip (no intervening Bus 0 frame) keeps mads_button_press == 1
+        # (a fresh MADS rising edge requires an intervening non-flipping RX frame to clear it).
         self._rx(self._lkas_hud_msg(lda_sa_toggle=fixed_toggle))
         self.assertEqual(1, self.safety.get_mads_button_press())
 
